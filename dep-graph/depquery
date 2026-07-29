@@ -1,0 +1,876 @@
+#!/usr/bin/env python3
+"""depquery -- headless, AI-friendly queries over the OpenBMC service dependency graph.
+
+Reads a graph.json produced by parse_units.py (built-image mode) and answers structured
+systemd dependency questions on stdout. It exists so an agent can query a precomputed,
+*authoritative* index instead of grepping unit files by hand -- which misses the things the
+parser already resolved correctly: implicit default-deps (in no file), /etc>/usr/lib
+precedence, alias folding, .wants/.requires symlink enablement, and mapper-wait decoding.
+
+Output is stable and line-oriented (TSV-ish) for easy machine reading; pass --json for raw
+JSON. Edge direction is always "source depends on / is ordered after target".
+
+Dataset resolution (first hit wins):
+  --dataset FILE                         use this graph as-is
+  --image ROOTFS [--source-tree DIR]     parse a built-image rootfs in-memory (uses parse_units)
+  --builddir DIR [--machine M]           find + parse the image rootfs under a Yocto build dir
+  (auto)  data/graphs/graph.image.*.json (newest) -> data/graphs/graph.*.json -> data/graph.json
+
+Commands:
+  deps <svc>            what <svc> needs / is ordered after   (outgoing edges)
+  rdeps <svc>           what needs <svc> / is ordered after it (incoming edges)
+  info <svc>            node metadata (kind, type, D-Bus name, provenance, files, flags)
+  path <A> <B>          a shortest dependency path A -> B
+  why-ordered <A> <B>   the direct directive(s) between A and B (both directions)
+  who-owns <objpath>    best-effort static owner of a D-Bus object path (mapper-wait target)
+  cycles                ordering cycles (boot races) + circular hard requirements
+  bare-after            app-level After=/Before= with no matching Requires=/Wants= (a trap)
+  issues                boot issues: ordering-without-pull graded by boot-reachability + cycle counts
+  orphans               mapper-wait object paths with no statically resolvable owner
+  find <substr>         fuzzy-list matching unit names
+  tree <unit>           systemctl list-dependencies equivalent (recursive tree); --reverse/--after/--before
+  stats                 graph summary
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import sys
+from collections import defaultdict, deque
+
+# Writing to a closed pipe (e.g. `depquery ... | head`) should exit quietly, not dump a
+# BrokenPipeError traceback.
+try:
+    from signal import signal, SIGPIPE, SIG_DFL
+    signal(SIGPIPE, SIG_DFL)
+except (ImportError, ValueError):
+    pass
+
+TOOLDIR = os.path.dirname(os.path.realpath(__file__))
+UNIT_SUFFIXES = (".service", ".target", ".socket", ".timer", ".mount", ".path",
+                 ".device", ".slice", ".scope", ".automount", ".swap")
+DEP_TYPES = ("requires", "requisite", "wants", "binds_to", "after", "before")
+PULL_TYPES = ("requires", "wants", "binds_to")
+ORDER_TYPES = ("after", "before")
+
+
+# --------------------------------------------------------------------------- #
+# Dataset loading
+# --------------------------------------------------------------------------- #
+def auto_dataset():
+    """Newest built-image cache, else any cached graph, else the committed fallback."""
+    cands = sorted(glob.glob(os.path.join(TOOLDIR, "data/graphs/graph.image.*.json")),
+                   key=os.path.getmtime, reverse=True)
+    cands += sorted(glob.glob(os.path.join(TOOLDIR, "data/graphs/graph.*.json")),
+                    key=os.path.getmtime, reverse=True)
+    fallback = os.path.join(TOOLDIR, "data/graph.json")
+    if os.path.exists(fallback):
+        cands.append(fallback)
+    seen, out = set(), []
+    for c in cands:
+        rp = os.path.realpath(c)
+        if rp not in seen:
+            seen.add(rp)
+            out.append(c)
+    return out[0] if out else None
+
+
+def build_from_image(rootfs, source_tree=None):
+    """Parse a built-image rootfs in-memory by reusing parse_units (no temp file)."""
+    sys.path.insert(0, TOOLDIR)
+    try:
+        import parse_units as pu
+    except ImportError:
+        sys.exit("depquery: cannot import parse_units.py (expected beside this script)")
+    g = pu.Graph()
+    src = pu.build_source_index(source_tree) if source_tree else None
+    pu.walk_image(rootfs, g, src)
+    pu.finalize_meta(g)
+    pu.collapse_templates(g)
+    pu.analyze(g)
+    return {"nodes": list(g.nodes.values()), "edges": g.edges, "stats": pu.build_stats(g)}
+
+
+# --------------------------------------------------------------------------- #
+# Auto-bootstrap: discover the build + generate the graph on demand, so the FIRST
+# query after a build just works (no manual ./depgraph step). The cache path scheme
+# matches depgraph exactly, so the two tools share caches and a rebuild (new rootfs
+# mtime -> new key) regenerates automatically.
+# --------------------------------------------------------------------------- #
+def _conf1(path):
+    """First meaningful line of a one-line config file (strip inline # comment + spaces)."""
+    try:
+        with open(path) as fh:
+            for line in fh:
+                v = line.split("#", 1)[0].strip()
+                if v:
+                    return v
+    except OSError:
+        pass
+    return None
+
+
+def _parent_openbmc(start):
+    """Nearest ancestor (or the dir itself) that holds a meta-nvidia clone."""
+    try:
+        d = os.path.realpath(start)
+    except OSError:
+        return None
+    while True:
+        if os.path.isdir(os.path.join(d, "meta-nvidia")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def resolve_openbmc(args):
+    """OpenBMC source tree for provenance labels: --openbmc / $DEPGRAPH_OPENBMC /
+    .depgraph-openbmc / a meta-nvidia clone above --builddir / a clone above this tool."""
+    if getattr(args, "openbmc", None):
+        return args.openbmc
+    if os.environ.get("DEPGRAPH_OPENBMC"):
+        return os.environ["DEPGRAPH_OPENBMC"]
+    conf = os.path.join(TOOLDIR, ".depgraph-openbmc")
+    if os.path.exists(conf):
+        v = _conf1(conf)
+        if v:
+            return v
+    if getattr(args, "builddir", None):
+        p = _parent_openbmc(args.builddir)
+        if p:
+            return p
+    return _parent_openbmc(os.path.dirname(TOOLDIR))
+
+
+def machine_of_rootfs(rootfs):
+    m = re.search(r"/work/([^/]+)-openbmc-[^/]+/obmc-phosphor-image/", rootfs)
+    return m.group(1) if m else "rootfs"
+
+
+def find_image_rootfs(ob, machine=None):
+    """Newest assembled image rootfs under the OpenBMC build tree, optionally for one machine.
+    Uses fixed-depth globs (fast) instead of walking the multi-GB build tree."""
+    pats = ["build*/tmp/work/*/obmc-phosphor-image/*/rootfs",
+            "build*/*/tmp/work/*/obmc-phosphor-image/*/rootfs",
+            "build*/*/*/tmp/work/*/obmc-phosphor-image/*/rootfs"]
+    cands = []
+    for pat in pats:
+        for r in glob.glob(os.path.join(ob, pat)):
+            if os.path.isdir(os.path.join(r, "usr/lib/systemd/system")):
+                cands.append(r)
+    if machine:
+        cands = [r for r in cands if ("/work/%s-openbmc-" % machine) in r]
+    if not cands:
+        return None
+    if not machine:
+        machines = sorted({machine_of_rootfs(r) for r in cands})
+        if len(machines) > 1:
+            sys.stderr.write("depquery: multiple machines built (%s) -- using newest; "
+                             "pass --machine to pick.\n" % ", ".join(machines))
+    return max(set(cands), key=os.path.getmtime)
+
+
+def find_rootfs_in_builddir(bd, machine=None):
+    """Newest assembled image rootfs directly under a Yocto build dir (the one holding tmp/work),
+    optionally for one machine. tmp* also covers multiconfig's tmp-<mc>."""
+    pats = ["tmp*/work/*/obmc-phosphor-image/*/rootfs",
+            "work/*/obmc-phosphor-image/*/rootfs",
+            "*/obmc-phosphor-image/*/rootfs"]
+    cands = []
+    for pat in pats:
+        for r in glob.glob(os.path.join(bd, pat)):
+            if os.path.isdir(os.path.join(r, "usr/lib/systemd/system")):
+                cands.append(r)
+    if machine:
+        cands = [r for r in cands if ("/work/%s-openbmc-" % machine) in r]
+    if not cands:
+        return None
+    if not machine:
+        machines = sorted({machine_of_rootfs(r) for r in cands})
+        if len(machines) > 1:
+            sys.stderr.write("depquery: multiple machines built (%s) -- using newest; "
+                             "pass --machine to pick.\n" % ", ".join(machines))
+    return max(set(cands), key=os.path.getmtime)
+
+
+def _cache_id(rootfs):
+    import hashlib
+    p = os.path.realpath(rootfs)
+    try:
+        m = int(os.path.getmtime(p))
+    except OSError:
+        m = 0
+    return hashlib.sha1(("%s:%d" % (p, m)).encode()).hexdigest()[:12]
+
+
+def _provenance_tree(ob):
+    """Source tree for NVIDIA provenance recovery: prefer meta-nvidia (fast), else the tree."""
+    if not ob:
+        return None
+    nv = os.path.join(ob, "meta-nvidia")
+    return nv if os.path.isdir(nv) else ob
+
+
+def generate_graph(rootfs, ob, out):
+    """Parse the rootfs and write the cache (shared with depgraph). Drops stale caches for
+    the same machine so the dir doesn't accumulate old builds."""
+    machine = machine_of_rootfs(rootfs)
+    sys.stderr.write("depquery: generating graph for %s from built image ...\n" % machine)
+    data = build_from_image(rootfs, source_tree=_provenance_tree(ob))
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    for old in glob.glob(os.path.join(TOOLDIR, "data/graphs/graph.image.%s@*.json" % machine)):
+        if os.path.realpath(old) != os.path.realpath(out):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+    with open(out, "w") as fh:
+        json.dump(data, fh)
+    return data
+
+
+def ensure_dataset(args):
+    """Return a graph path, generating it from the newest built image if needed."""
+    if args.dataset:
+        if not os.path.exists(args.dataset):
+            sys.exit("depquery: dataset not found: %s" % args.dataset)
+        return args.dataset
+    ob = resolve_openbmc(args)
+    if getattr(args, "builddir", None):
+        if not os.path.isdir(args.builddir):
+            sys.exit("depquery: --builddir is not a directory: %s" % args.builddir)
+        rootfs = find_rootfs_in_builddir(args.builddir, args.machine)
+    else:
+        rootfs = find_image_rootfs(ob, args.machine) if ob else None
+    if rootfs:
+        out = os.path.join(TOOLDIR, "data/graphs/graph.image.%s@%s.json"
+                           % (args.machine or machine_of_rootfs(rootfs), _cache_id(rootfs)))
+        if os.path.exists(out) and not args.refresh:
+            return out
+        if args.no_generate:
+            cached = auto_dataset()
+            if cached:
+                sys.stderr.write("depquery: --no-generate: using existing cache %s\n" % cached)
+                return cached
+            sys.exit("depquery: graph not generated and --no-generate set (run ./depgraph or drop --no-generate)")
+        generate_graph(rootfs, ob, out)
+        return out
+    # No build discovered -- fall back to any existing cache, else explain.
+    cached = auto_dataset()
+    if cached:
+        sys.stderr.write("depquery: no built image discovered; using existing graph %s\n" % cached)
+        return cached
+    sys.exit("depquery: no built image found and no cached graph.\n"
+             "  point at your build:  depquery --builddir <your Yocto build dir> ...\n"
+             "  or build one (bitbake obmc-phosphor-image), or pass --image <rootfs> / --dataset <file>.")
+
+
+def load_graph(args):
+    if args.image:
+        if not os.path.isdir(args.image):
+            sys.exit("depquery: --image is not a directory: %s" % args.image)
+        return build_from_image(args.image, args.source_tree), "(in-memory: %s)" % args.image
+    path = ensure_dataset(args)
+    with open(path) as fh:
+        return json.load(fh), path
+
+
+# --------------------------------------------------------------------------- #
+# Graph model + name resolution
+# --------------------------------------------------------------------------- #
+class Graph:
+    def __init__(self, data):
+        self.nodes = {n["id"]: n for n in data.get("nodes", [])}
+        self.edges = data.get("edges", [])
+        self.stats = data.get("stats", {})
+        self.out = defaultdict(list)
+        self.inc = defaultdict(list)
+        for e in self.edges:
+            self.out[e["source"]].append(e)
+            self.inc[e["target"]].append(e)
+
+
+def stem(s):
+    for x in UNIT_SUFFIXES:
+        if s.endswith(x):
+            return s[:-len(x)]
+    return s
+
+
+def resolve(g, q):
+    """Fuzzy-resolve a unit name. Returns (id, candidates). id is None if not unique."""
+    ids = list(g.nodes)
+    ql = q.lower()
+    if q in g.nodes:
+        return q, []
+    ci = [i for i in ids if i.lower() == ql]
+    if len(ci) == 1:
+        return ci[0], []
+    st = [i for i in ids if stem(i).lower() == ql or stem(i).lower().split(".")[-1] == ql]
+    if len(st) == 1:
+        return st[0], []
+    svc = [i for i in st if i.endswith(".service")]
+    if len(svc) == 1:
+        return svc[0], []
+    sub = [i for i in ids if ql in i.lower()]
+    if len(sub) == 1:
+        return sub[0], []
+    return None, sorted(sub)
+    
+
+def need(g, q):
+    """Resolve or exit with a helpful candidate list."""
+    name, cands = resolve(g, q)
+    if name:
+        return name
+    if cands:
+        sys.stderr.write("depquery: '%s' is ambiguous or not exact. Candidates:\n" % q)
+        for c in cands[:25]:
+            sys.stderr.write("  " + c + "\n")
+        if len(cands) > 25:
+            sys.stderr.write("  ... and %d more\n" % (len(cands) - 25))
+    else:
+        sys.stderr.write("depquery: no unit matches '%s' (try: depquery find %s)\n" % (q, q))
+    sys.exit(2)
+
+
+# --------------------------------------------------------------------------- #
+# Formatting
+# --------------------------------------------------------------------------- #
+def edge_line(e, other):
+    """Stable TSV-ish line: <type>\t<origin>\t<other>[\tvia-dbus=<path>][\t<condition>]."""
+    cols = [e["type"], e.get("origin", ""), other]
+    if e.get("via_mapper_wait"):
+        cols.append("via-dbus=" + (e.get("mapper_path") or e.get("raw", "")))
+    if e.get("condition"):
+        cols.append("cond=" + e["condition"])
+    return "\t".join(cols)
+
+
+def dump_json(obj):
+    print(json.dumps(obj, indent=2))
+
+
+# --------------------------------------------------------------------------- #
+# Commands
+# --------------------------------------------------------------------------- #
+def cmd_deps(g, args, direction):
+    name = need(g, args.service)
+    raw = g.out[name] if direction == "out" else g.inc[name]
+    rows = [e for e in raw if args.include_conflicts or e["type"] != "conflicts"]
+    rows.sort(key=lambda e: (DEP_TYPES.index(e["type"]) if e["type"] in DEP_TYPES else 9,
+                             (e["target"] if direction == "out" else e["source"])))
+    if args.json:
+        dump_json({"unit": name, "direction": direction,
+                   "edges": [{**e, "other": e["target"] if direction == "out" else e["source"]}
+                             for e in rows]})
+        return
+    verb = "depends on / ordered after" if direction == "out" else "needed by / precedes"
+    print("# %s  --  %s  (%d)" % (name, verb, len(rows)))
+    for e in rows:
+        other = e["target"] if direction == "out" else e["source"]
+        print(edge_line(e, other))
+
+
+def cmd_info(g, args):
+    name = need(g, args.service)
+    n = g.nodes[name]
+    m = n.get("meta") or {}
+    if args.json:
+        dump_json(n)
+        return
+    print("# " + name)
+    fields = [
+        ("kind", n.get("kind")),
+        ("type", m.get("service_type")),
+        ("dbus_name", m.get("bus_name")),
+        ("is_dbus_service", m.get("is_dbus_service")),
+        ("is_oneshot", m.get("is_oneshot")),
+        ("nvidia", n.get("is_nvidia")),
+        ("sub_layers", ",".join(m.get("sub_layers", [])) or None),
+        ("masked", m.get("masked")),
+        ("aliases", ",".join(m.get("aliases", [])) or None),
+        ("in_degree", n.get("in_degree")),
+        ("out_degree", n.get("out_degree")),
+        ("betweenness", n.get("betweenness")),
+        ("in_cycle", n.get("in_cycle")),
+        ("boot_hub", n.get("is_boot_hub")),
+        ("app_anchor", n.get("is_app_anchor")),
+        ("description", m.get("description")),
+        ("exec_start", m.get("exec_start")),
+    ]
+    for k, v in fields:
+        if v not in (None, "", False):
+            print("%-16s %s" % (k, v))
+    for f in n.get("files", []):
+        print("%-16s %s" % ("file", f))
+
+
+def cmd_path(g, args):
+    a = need(g, args.a)
+    b = need(g, args.b)
+    # Follow forward dependency/ordering edges only (requires/requisite/wants/binds_to/after).
+    # 'before' is reverse ordering and 'conflicts' is mutual exclusion -- neither is a "A leads
+    # to B" dependency step, so including them would produce misleading paths.
+    forward = ("requires", "requisite", "wants", "binds_to", "after")
+    prev = {a: None}
+    q = deque([a])
+    while q:
+        u = q.popleft()
+        if u == b:
+            break
+        for e in g.out[u]:
+            if e["type"] not in forward:
+                continue
+            v = e["target"]
+            if v not in prev:
+                prev[v] = (u, e)
+                q.append(v)
+    if b not in prev:
+        if args.json:
+            dump_json({"from": a, "to": b, "path": None})
+        else:
+            print("# no dependency path %s -> %s" % (a, b))
+        return
+    chain = []
+    cur = b
+    while prev[cur] is not None:
+        u, e = prev[cur]
+        chain.append((u, e, cur))
+        cur = u
+    chain.reverse()
+    if args.json:
+        dump_json({"from": a, "to": b,
+                   "hops": [{"from": u, "type": e["type"], "origin": e.get("origin"),
+                             "to": v, "via_mapper_wait": e.get("via_mapper_wait", False)}
+                            for u, e, v in chain]})
+        return
+    print("# path %s -> %s  (%d hops)" % (a, b, len(chain)))
+    print(a)
+    for u, e, v in chain:
+        mw = "  via-dbus" if e.get("via_mapper_wait") else ""
+        print("  --%s[%s]-->  %s%s" % (e["type"], e.get("origin", ""), v, mw))
+
+
+def cmd_why_ordered(g, args):
+    a = need(g, args.a)
+    b = need(g, args.b)
+    direct = [e for e in g.out[a] if e["target"] == b] + [e for e in g.inc[a] if e["source"] == b]
+    if args.json:
+        dump_json({"a": a, "b": b, "edges": direct})
+        return
+    if not direct:
+        print("# no direct directive between %s and %s" % (a, b))
+        return
+    print("# direct directives between %s and %s  (%d)" % (a, b, len(direct)))
+    for e in direct:
+        print("%s\t--%s[%s]-->\t%s%s" % (
+            e["source"], e["type"], e.get("origin", ""), e["target"],
+            "  via-dbus" if e.get("via_mapper_wait") else ""))
+
+
+def _dotted(path):
+    """Object path -> dotted form for display: /xyz/openbmc_project/state/host0 ->
+    xyz.openbmc_project.state.host0 (mapper '%i' specifier dropped)."""
+    p = path.replace("obj://", "").strip("/")
+    p = p.replace("/", ".").replace("%i", "").replace("%I", "")
+    return p.strip(".")
+
+
+def _norm(s):
+    """Normalize a dotted path / bus name for instance-agnostic EXACT comparison:
+    lowercase, drop the '%i' specifier, and strip a trailing instance index on the LAST
+    segment only (host0/host%i -> host). We match EXACTLY (path root == bus name), never by
+    prefix: a unit owning BusName=…Control.Host does NOT own every object under
+    /…/control/host/* (those are Settings), so a prefix match would be confidently wrong."""
+    s = s.lower().replace("%i", "").replace("%I", "")
+    segs = s.split(".")
+    if segs:
+        segs[-1] = re.sub(r"\d+$", "", segs[-1])
+    return ".".join(segs)
+
+
+def _busname_norm_map(g):
+    m = {}
+    for nid, n in g.nodes.items():
+        b = (n.get("meta") or {}).get("bus_name")
+        if b:
+            m.setdefault(_norm(b), (b, nid))
+    return m
+
+
+def _static_owner(g, objpath):
+    """(bus_name, owner_id) if the object path's root EXACTLY equals a unit's BusName=
+    (instance-normalized), else (None, None). High precision, low recall by design."""
+    return _busname_norm_map(g).get(_norm(_dotted(objpath)), (None, None))
+
+
+def cmd_who_owns(g, args):
+    dotted = _dotted(args.objpath)
+    bname, owner = _static_owner(g, args.objpath)
+    if args.json:
+        dump_json({"path": args.objpath, "dotted": dotted, "owner": owner,
+                   "bus_name": bname, "confidence": "inferred-static" if owner else "unresolved"})
+        return
+    print("# who-owns %s  (dotted: %s)" % (args.objpath, dotted))
+    if owner:
+        print("owner\t%s\t[BusName=%s, exact match]" % (owner, bname))
+        print("note\tstatic match (path root == BusName=); confirm sub-objects with a busctl/ObjectMapper capture")
+    else:
+        print("owner\t(unresolved)")
+        print("note\tno BusName= equals this path root; the real owner is a runtime fact -> needs a busctl/ObjectMapper capture")
+
+
+def cmd_cycles(g, args):
+    cyc = g.stats.get("cycles", []) or []
+    req = g.stats.get("requirement_cycles", []) or []
+    paths = g.stats.get("cycle_paths", []) or []
+    if args.json:
+        dump_json({"ordering_cycles": cyc, "cycle_paths": paths,
+                   "requirement_cycles": req})
+        return
+    print("# ordering cycles (boot races): %d" % len(cyc))
+    if paths:
+        # Show the actual traversable loop -- each unit "─after→" the next, the last
+        # closing back to the first -- with the directive that creates each hop, so the
+        # exact edge to cut is visible. Every stored ordering edge means "source starts
+        # after target" (Before= is stored reversed), so we always say "after" and note
+        # the authoring directive as provenance. scc_size = every unit entangled in the
+        # knot (balloons when the loop crosses hub targets); loop_len = the real cycle.
+        def _prov(e):
+            if e.get("type") == "before":
+                return "from Before=, %s" % e.get("origin", "")
+            o = e.get("origin", "")
+            return "implicit default-dep" if o == "implicit" else o
+        for p in paths:
+            edges = p.get("edges") or []
+            loop_len = len(edges)
+            scc = p.get("scc_size", loop_len)
+            extra = ("  (entangled SCC: %d units)" % scc) if scc > loop_len else ""
+            print("  ordering cycle: %d-unit loop%s" % (loop_len, extra))
+            for e in edges:
+                print("     %s  ─after→  %s   [%s]"
+                      % (e["source"], e["target"], _prov(e)))
+            print("     ↺ closes back to %s" % (edges[0]["source"] if edges else ""))
+    else:                                   # older graph without cycle_paths
+        for grp in cyc:
+            print("  " + " -> ".join(grp))
+    print("# circular hard requirements (not a race, but coupling): %d" % len(req))
+    for grp in req:
+        print("  " + " <-> ".join(grp))
+
+
+def cmd_bare_after(g, args):
+    order = defaultdict(set)
+    pull = defaultdict(set)
+    for e in g.edges:
+        if e["type"] in ORDER_TYPES and not e.get("via_mapper_wait"):
+            order[e["source"]].add(e["target"])
+        if e["type"] in PULL_TYPES:
+            pull[e["source"]].add(e["target"])
+    rows = []
+    for s, ts in order.items():
+        for t in ts:
+            if t in pull[s] or t not in g.nodes:
+                continue
+            if not args.all:
+                # app-level traps only: skip generic boot hubs and the implicit boilerplate
+                if (g.nodes.get(t) or {}).get("is_boot_hub"):
+                    continue
+                # is there an implicit-only ordering? skip those (default-dep noise)
+                origins = {e.get("origin") for e in g.out[s]
+                           if e["target"] == t and e["type"] in ORDER_TYPES}
+                if origins == {"implicit"}:
+                    continue
+            rows.append((s, t))
+    rows.sort()
+    if args.json:
+        dump_json({"bare_after": [{"unit": s, "ordered_after": t} for s, t in rows]})
+        return
+    scope = "all" if args.all else "app-level"
+    print("# %s After=/Before= with no matching Requires=/Wants= : %d" % (scope, len(rows)))
+    print("# (the trap: ordering that only takes effect if something else pulls the target in)")
+    for s, t in rows:
+        print("%s\tordered-after\t%s" % (s, t))
+
+
+def _ordering_no_pull(g):
+    """Graded After=/Before= edges with no matching pull. Prefers the precomputed analysis
+    (parse_units writes stats.ordering_no_pull); falls back to computing it here so older
+    cached datasets still answer. Severity: high (target pulled by nobody -> ordering voids),
+    activated (target is on-demand: template / socket|path|device|timer, so no static puller
+    is expected), effective (someone else pulls the target into boot -> the ordering applies)."""
+    pre = g.stats.get("ordering_no_pull")
+    if pre is not None:
+        return pre
+    PULL = ("requires", "wants", "binds_to")
+    pull_succ = defaultdict(list)
+    pull_pairs = defaultdict(set)
+    for e in g.edges:
+        if e["type"] in PULL:
+            pull_succ[e["source"]].append(e["target"])
+            pull_pairs[e["source"]].add(e["target"])
+    seeds = []
+    for cand in (g.stats.get("default_target"), "multi-user.target", "default.target",
+                 "basic.target", "sysinit.target"):
+        if cand and cand in g.nodes and cand not in seeds:
+            seeds.append(cand)
+    boot, stack = set(), list(seeds)
+    while stack:
+        u = stack.pop()
+        if u in boot:
+            continue
+        boot.add(u)
+        stack.extend(v for v in pull_succ.get(u, ()) if v not in boot)
+    node_set = set(g.nodes)
+    SUF = (".service", ".socket", ".target", ".timer", ".path", ".device", ".mount",
+           ".swap", ".automount", ".slice", ".scope")
+
+    def _stem2(n):
+        for s in SUF:
+            if n.endswith(s):
+                return n[:-len(s)]
+        return n
+    ACT = {"device", "socket", "path", "timer", "mount", "swap", "automount", "slice", "scope"}
+
+    def _on_demand(name):
+        nd = g.nodes.get(name) or {}
+        if nd.get("is_template") or nd.get("kind") in ACT:
+            return True
+        st = _stem2(name)
+        return any((st + x) in node_set for x in (".socket", ".path", ".timer", ".device"))
+    rank = {"high": 0, "activated": 1, "effective": 2}
+    rows = []
+    for e in g.edges:
+        if e["type"] not in ("after", "before") or e.get("via_mapper_wait"):
+            continue
+        if e.get("origin") == "implicit":
+            continue
+        s, t = e["source"], e["target"]
+        if s not in g.nodes or t not in g.nodes:
+            continue
+        if t in pull_pairs.get(s, ()):
+            continue
+        if g.nodes[t].get("is_boot_hub"):
+            continue
+        if s not in boot:
+            continue
+        sev = "effective" if t in boot else ("activated" if _on_demand(t) else "high")
+        rows.append({"source": s, "target": t, "type": e["type"], "origin": e.get("origin", ""),
+                     "severity": sev, "target_kind": g.nodes[t].get("kind"),
+                     "source_nvidia": bool(g.nodes[s].get("is_nvidia")),
+                     "target_nvidia": bool(g.nodes[t].get("is_nvidia"))})
+    rows.sort(key=lambda r: (rank.get(r["severity"], 9), r["source"], r["target"], r["type"]))
+    return rows
+
+
+def cmd_issues(g, args):
+    """Boot-correctness issues. Headlines the 'ordering without pull' findings (graded), and
+    notes cycle counts so it reads as the one-stop issue overview (the UI's future Issues tab)."""
+    rows = _ordering_no_pull(g)
+    sel = {"high": {"high"}, "activated": {"activated"}, "effective": {"effective"},
+           "actionable": {"high", "activated"}, "all": {"high", "activated", "effective"}}[args.risk]
+    shown = [r for r in rows if r["severity"] in sel and (not args.nvidia or r["source_nvidia"] or r["target_nvidia"])]
+    counts = {k: sum(1 for r in rows if r["severity"] == k) for k in ("high", "activated", "effective")}
+    cyc = len(g.stats.get("cycles", []) or [])
+    req = len(g.stats.get("requirement_cycles", []) or [])
+    if args.json:
+        dump_json({"ordering_no_pull": shown, "counts": counts,
+                   "ordering_cycles": cyc, "requirement_cycles": req})
+        return
+    print("# boot issues  --  ordering-cycles=%d  requirement-cycles=%d" % (cyc, req))
+    print("# ordering without pull:  high=%d  activated=%d  effective=%d   (showing risk=%s%s, %d)"
+          % (counts["high"], counts["activated"], counts["effective"], args.risk,
+             ", nvidia-only" if args.nvidia else "", len(shown)))
+    print("# severity\tsource\t--type-->\ttarget\t[kind]")
+    for r in shown:
+        nv = " nvidia" if (r["source_nvidia"] or r["target_nvidia"]) else ""
+        print("%-9s\t%s\t--%s-->\t%s\t[%s%s]"
+              % (r["severity"], r["source"], r["type"], r["target"], r.get("target_kind") or "", nv))
+
+
+def cmd_orphans(g, args):
+    objs = sorted(nid for nid, n in g.nodes.items() if n.get("kind") == "dbus-object")
+    rows = [(o, _static_owner(g, o)[1]) for o in objs]
+    if args.json:
+        dump_json({"objects": [{"path": o, "static_owner": owner} for o, owner in rows]})
+        return
+    unresolved = [o for o, owner in rows if not owner]
+    print("# mapper-wait D-Bus object paths: %d total, %d unresolved (need a live capture)"
+          % (len(rows), len(unresolved)))
+    for o, owner in rows:
+        print("%s\t%s" % (o, owner or "(unresolved)"))
+
+
+def cmd_find(g, args):
+    ql = args.substr.lower()
+    hits = sorted(i for i in g.nodes if ql in i.lower())
+    if args.json:
+        dump_json({"query": args.substr, "matches": hits})
+        return
+    print("# %d match(es) for '%s'" % (len(hits), args.substr))
+    for h in hits:
+        n = g.nodes[h]
+        tag = "nvidia" if n.get("is_nvidia") else "upstream"
+        print("%s\t%s\t%s" % (h, n.get("kind", ""), tag))
+
+
+def cmd_tree(g, args):
+    """`systemctl list-dependencies` equivalent, computed offline from the built image.
+    Default: the recursive Requires/Wants/BindsTo "pulls in" tree (what systemctl shows).
+    --reverse: what pulls the unit in. --after/--before: the ordering tree. Because the graph
+    includes the implicit default-deps systemd injects, this matches the live tree far better
+    than reading unit files by hand -- the gap is only boot-time generator units."""
+    if args.unit:
+        root = need(g, args.unit)
+    else:
+        root = g.stats.get("default_target") or ("default.target" if "default.target" in g.nodes else None)
+        if not root:
+            sys.exit("depquery: no default target in graph; pass a unit explicitly")
+    if args.after:
+        types, rev, verb, flag = {"after"}, False, "is ordered after", " --after"
+    elif args.before:
+        types, rev, verb, flag = {"before"}, False, "is ordered before", " --before"
+    else:
+        types = {"requires", "wants", "binds_to"}
+        rev = args.reverse
+        verb = "is pulled in by" if rev else "pulls in"
+        flag = " --reverse" if rev else ""
+
+    def kids(u):
+        best = {}
+        for e in (g.inc[u] if rev else g.out[u]):
+            if e["type"] not in types:
+                continue
+            other = e["source"] if rev else e["target"]
+            if other == u:
+                continue
+            rank = DEP_TYPES.index(e["type"]) if e["type"] in DEP_TYPES else 9
+            if other not in best or rank < best[other][0]:
+                best[other] = (rank, e["type"])
+        return sorted(((o, t) for o, (r, t) in best.items()), key=lambda x: (DEP_TYPES.index(x[1]) if x[1] in DEP_TYPES else 9, x[0]))
+
+    if args.json:
+        seen = set()
+        def node(u):
+            seen.add(u)
+            out = {"unit": u, "children": []}
+            for o, t in kids(u):
+                if o in seen:
+                    out["children"].append({"unit": o, "type": t, "repeat": True})
+                else:
+                    c = node(o); c["type"] = t; out["children"].append(c)
+            return out
+        dump_json({"root": root, "mode": verb, "tree": node(root)})
+        return
+
+    print("# %s  %s …  (systemctl list-dependencies%s equivalent, from the built image)"
+          % (root, verb, flag))
+    print(root)
+    seen = {root}
+
+    def walk(u, prefix):
+        ch = kids(u)
+        for i, (o, t) in enumerate(ch):
+            last = (i == len(ch) - 1)
+            conn = "`- " if last else "|- "
+            if o in seen:
+                print("%s%s%s  (...)" % (prefix, conn, o))
+            else:
+                seen.add(o)
+                print("%s%s%s" % (prefix, conn, o))
+                walk(o, prefix + ("   " if last else "|  "))
+    walk(root, "")
+
+
+def cmd_stats(g, args):
+    s = g.stats
+    if args.json:
+        dump_json(s)
+        return
+    keys = ["node_count", "edge_count", "default_target", "nvidia_node_count",
+            "masked_count", "edges_by_type", "edges_by_origin", "nodes_by_kind"]
+    for k in keys:
+        if k in s:
+            print("%-18s %s" % (k, s[k]))
+    print("%-18s %d" % ("ordering_cycles", len(s.get("cycles", []) or [])))
+    print("%-18s %d" % ("requirement_cycles", len(s.get("requirement_cycles", []) or [])))
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dataset", help="graph.json to query (default: auto-discover/generate)")
+    ap.add_argument("--image", help="parse a built-image rootfs in-memory instead")
+    ap.add_argument("--source-tree", help="(with --image) source tree for NVIDIA provenance")
+    ap.add_argument("--machine", help="built-image machine to query (e.g. lupine); auto if one is built")
+    ap.add_argument("--builddir", help="Yocto build dir holding tmp/work (finds the image rootfs under it)")
+    ap.add_argument("--openbmc", help="OpenBMC source tree for provenance (default: auto from --builddir / parent clone)")
+    ap.add_argument("--refresh", action="store_true", help="regenerate the graph even if cached")
+    ap.add_argument("--no-generate", action="store_true", help="never generate; use an existing cache only")
+    ap.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("deps", help="what <svc> needs / is ordered after")
+    p.add_argument("service")
+    p.add_argument("--include-conflicts", action="store_true")
+    p = sub.add_parser("rdeps", help="what needs <svc>")
+    p.add_argument("service")
+    p.add_argument("--include-conflicts", action="store_true")
+    p = sub.add_parser("info", help="node metadata")
+    p.add_argument("service")
+    p = sub.add_parser("path", help="a shortest dependency path A -> B")
+    p.add_argument("a")
+    p.add_argument("b")
+    p = sub.add_parser("why-ordered", help="direct directives between A and B")
+    p.add_argument("a")
+    p.add_argument("b")
+    p = sub.add_parser("who-owns", help="best-effort static owner of a D-Bus object path")
+    p.add_argument("objpath")
+    sub.add_parser("cycles", help="ordering + requirement cycles")
+    p = sub.add_parser("bare-after", help="After=/Before= with no Requires=/Wants=")
+    p.add_argument("--all", action="store_true", help="include hubs + implicit boilerplate")
+    p = sub.add_parser("issues", help="boot issues: ordering-without-pull (graded) + cycle counts")
+    p.add_argument("--risk", choices=["high", "activated", "effective", "actionable", "all"],
+                   default="actionable", help="which severities to show (default: actionable=high+activated)")
+    p.add_argument("--nvidia", action="store_true", help="only rows touching an NVIDIA unit")
+    sub.add_parser("orphans", help="mapper-wait object paths with no static owner")
+    p = sub.add_parser("find", help="fuzzy-list matching unit names")
+    p.add_argument("substr")
+    p = sub.add_parser("tree", help="systemctl list-dependencies equivalent (recursive tree) from the image")
+    p.add_argument("unit", nargs="?", help="root unit (default: the image's default.target)")
+    p.add_argument("--reverse", action="store_true", help="what pulls the unit in (like --reverse)")
+    p.add_argument("--after", action="store_true", help="units the unit is ordered after (like --after)")
+    p.add_argument("--before", action="store_true", help="units ordered after the unit (like --before)")
+    sub.add_parser("stats", help="graph summary")
+
+    args = ap.parse_args()
+    data, src = load_graph(args)
+    g = Graph(data)
+
+    dispatch = {
+        "deps": lambda: cmd_deps(g, args, "out"),
+        "rdeps": lambda: cmd_deps(g, args, "in"),
+        "info": lambda: cmd_info(g, args),
+        "path": lambda: cmd_path(g, args),
+        "why-ordered": lambda: cmd_why_ordered(g, args),
+        "who-owns": lambda: cmd_who_owns(g, args),
+        "cycles": lambda: cmd_cycles(g, args),
+        "bare-after": lambda: cmd_bare_after(g, args),
+        "issues": lambda: cmd_issues(g, args),
+        "orphans": lambda: cmd_orphans(g, args),
+        "find": lambda: cmd_find(g, args),
+        "tree": lambda: cmd_tree(g, args),
+        "stats": lambda: cmd_stats(g, args),
+    }
+    dispatch[args.cmd]()
+
+
+if __name__ == "__main__":
+    main()

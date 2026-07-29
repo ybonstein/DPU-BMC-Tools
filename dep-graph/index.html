@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NVIDIA Service Dependency Map · meta-nvidia</title>
+<!-- Vendored for offline/air-gapped use. Pinned versions; sources in README.md.
+     Load order matters: dagre before cytoscape-dagre (which extends cytoscape). -->
+<script src="vendor/cytoscape.min.js"></script>
+<script src="vendor/dagre.min.js"></script>
+<script src="vendor/cytoscape-dagre.min.js"></script>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div id="app">
+  <!-- Top bar -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="mark">meta<b>·</b>nvidia</span>
+      <span class="tag">service dependency map</span>
+    </div>
+
+    <!-- branch/commit this graph was generated from (depgraph <branch>); hidden otherwise -->
+    <div class="srcchip" id="srcChip" style="display:none"></div>
+
+    <div class="search">
+      <svg class="ico" width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="5" stroke="currentColor" stroke-width="1.5"/><path d="M11 11L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+      <input id="search" type="search" autocomplete="off" spellcheck="false" placeholder="Search services, targets, sockets…" />
+      <kbd>/</kbd>
+      <div class="results" id="results"></div>
+    </div>
+
+    <div class="readouts" id="readouts"></div>
+
+    <select class="ds" id="dataset" title="Dataset">
+      <option value="data/graph.json">All NVIDIA · meta-nvidia</option>
+    </select>
+  </header>
+
+  <div class="workspace">
+    <!-- Left rail -->
+    <aside class="rail" id="rail">
+      <!-- FOCUS: repo focus + neighbourhood (combined), open, on top -->
+      <div class="grp">
+        <div class="grp-h">Focus</div>
+        <div class="field">
+          <label for="repoFocus">Focus a child repo</label>
+          <select class="sel" id="repoFocus">
+            <option value="">All NVIDIA repos</option>
+          </select>
+        </div>
+        <div class="field depth-field">
+          <label for="depth">Neighborhood depth (degrees from selection)</label>
+          <div class="rangerow">
+            <input id="depth" type="range" min="1" max="8" value="8" />
+            <span class="rv" id="depthVal">all</span>
+          </div>
+        </div>
+        <label class="toggle">
+          <input type="checkbox" id="nvOnly" />
+          <span>NVIDIA services only<br><span class="sub">hide upstream units referenced as context</span></span>
+        </label>
+        <label class="toggle">
+          <input type="checkbox" id="hideHubs" checked />
+          <span>Hide convergence hubs<br><span class="sub">the targets/anchors everything attaches to: multi-user.target, sockets.target, boot-complete, Logging…</span></span>
+        </label>
+      </div>
+
+      <!-- CONNECTIONS: the systemd dependency edges — a master on/off plus per-type filters. -->
+      <div class="grp">
+        <div class="grp-h">Connections</div>
+        <label class="toggle">
+          <input type="checkbox" id="depToggle" checked />
+          <span>Show dependency lines<br><span class="sub">static systemd ordering &amp; requirements</span></span>
+        </label>
+        <div class="subhead">Relationship types</div>
+        <div class="efilter" id="filters"></div>
+      </div>
+
+      <!-- ENCODING: layout + colour/size, collapsed by default, at the bottom -->
+      <div class="grp collapsible closed" id="encGrp">
+        <div class="grp-h" id="encH">Encoding
+          <svg class="chev" width="11" height="11" viewBox="0 0 10 10"><path d="M2 3.5L5 6.5L8 3.5" stroke="currentColor" fill="none" stroke-width="1.4" stroke-linecap="round"/></svg>
+        </div>
+        <div class="grp-body">
+          <div class="field">
+            <label for="layoutSel">Layout</label>
+            <select class="sel" id="layoutSel">
+              <option value="cose">Force-directed — natural clusters</option>
+              <option value="dagre-lr">Layered — left to right</option>
+              <option value="dagre-tb">Layered — top to bottom</option>
+              <option value="concentric">Concentric — anchors in center</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="spread">Spacing</label>
+            <div class="rangerow">
+              <input id="spread" type="range" min="40" max="320" value="160" />
+              <span class="rv" id="spreadVal">160</span>
+            </div>
+          </div>
+          <div class="field">
+            <label for="colorMode">Color nodes by</label>
+            <select class="sel" id="colorMode">
+              <option value="repo">Child repo (sub-layer)</option>
+              <option value="community">Subsystem cluster</option>
+              <option value="kind">Unit kind</option>
+              <option value="cycle">In a cycle</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="sizeMode">Size nodes by</label>
+            <select class="sel" id="sizeMode">
+              <option value="in_degree">How depended-on</option>
+              <option value="uniform">Uniform</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Canvas -->
+    <main class="stage">
+      <div class="railtoggle">
+        <button class="iconbtn" id="railBtn" title="Toggle controls" aria-label="Toggle controls">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 4h12M2 8h12M2 12h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div id="cy"></div>
+
+      <div class="canvas-hint" id="hint">Tip: click a node to inspect it · double-click to fit its branch · press <b>/</b> to search</div>
+
+      <div class="mapctl">
+        <button id="zoomIn" title="Zoom in" aria-label="Zoom in">+</button>
+        <button id="zoomOut" title="Zoom out" aria-label="Zoom out">−</button>
+        <button id="fitBtn" title="Fit whole graph" aria-label="Fit whole graph">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M2 5V2h3M11 2h3v3M14 11v3h-3M5 14H2v-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+
+      <div class="legend closed" id="legend">
+        <div class="legend-h" id="legendH">
+          <span>Legend</span>
+          <svg class="chev" width="11" height="11" viewBox="0 0 10 10"><path d="M2 3.5L5 6.5L8 3.5" stroke="currentColor" fill="none" stroke-width="1.4" stroke-linecap="round"/></svg>
+        </div>
+        <div class="legend-b" id="legendBody"></div>
+      </div>
+
+      <!-- Cycle overlay: a big, dedicated ring diagram of one ordering loop (opened from Issues). -->
+      <div class="cyc-ov" id="cycleOv" hidden>
+        <div class="cyc-ov-head">
+          <div class="cyc-ov-title" id="cycOvTitle"></div>
+          <button class="btn cyc-ov-close" id="cycOvClose">Close ✕</button>
+        </div>
+        <div class="cyc-ov-stage" id="cycOvStage">
+          <svg class="cyc-ov-svg" id="cycOvSvg" preserveAspectRatio="xMidYMid meet"></svg>
+        </div>
+        <div class="cyc-ov-foot" id="cycOvFoot"></div>
+      </div>
+    </main>
+
+    <!-- Inspector -->
+    <aside class="inspector" id="inspector">
+      <div class="insp-pad" id="inspBody"></div>
+    </aside>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
