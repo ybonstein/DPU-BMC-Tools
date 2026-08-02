@@ -1,0 +1,27 @@
+# depgraph launcher runtime state + local machine config (host-specific paths)
+.depgraph-server
+.depgraph-openbmc
+.depgraph-remote
+.depgraph-vm
+
+# Generated/cached graphs under data/ regenerate on demand from `./depgraph`.
+# The committed data/graph.json is the zero-setup fallback, so keep that one.
+data/*
+!data/graph.json
+
+# OS / editor cruft
+*.bak
+.DS_Store
+._*
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Claude local personal settings (keep the shipped skills below)
+.claude/settings.local.json
+
+# Cursor local state -- but keep the shipped agent skill (.cursor/skills/) so the
+# depquery skill travels with the tool.
+.cursor/*
+!.cursor/skills/

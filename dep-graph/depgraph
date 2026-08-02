@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+# depgraph -- open the OpenBMC service dependency graph in your browser, focused on a service.
+#
+# It graphs a real BUILT IMAGE (complete & accurate): it finds the assembled rootfs under your
+# build directory (tmp*/work/.../obmc-phosphor-image/*/rootfs), parses it with full systemd load
+# semantics (precedence, masking, aliases, materialized .wants/.requires + implicit default-deps),
+# caches the graph per rootfs mtime, then serves the offline UI on 127.0.0.1 and opens it. NVIDIA
+# vendor/layer provenance is recovered from the OpenBMC source tree found by walking up from the
+# build dir to a meta-nvidia clone (or --openbmc / $DEPGRAPH_OPENBMC / .depgraph-openbmc).
+#
+#   ./depgraph --builddir <dir>     point at the build dir; graph its image (the usual way)
+#   ./depgraph --builddir <dir> <service>   built image, focused on <service> (fuzzy match)
+#   ./depgraph --builddir <dir> --machine lupine   pick the board when several are built
+#   ./depgraph --image <rootfs>     parse a specific rootfs directly
+#   ./depgraph --stop               stop the local server
+#
+# Built-image only: there is no live-BMC or git-fetch path. The graph is produced entirely from
+# the build tree on this host. `depquery` answers the same data on the command line.
+set -euo pipefail
+
+# ---- locate the tool dir, resolving through symlinks (bash 3.2-safe) --------
+SELF="${BASH_SOURCE[0]}"
+while [ -h "$SELF" ]; do
+  d="$(cd -P "$(dirname "$SELF")" && pwd)"
+  SELF="$(readlink "$SELF")"
+  case "$SELF" in /*) ;; *) SELF="$d/$SELF" ;; esac
+done
+DIR="$(cd -P "$(dirname "$SELF")" && pwd)"
+STATEFILE="$DIR/.depgraph-server"
+
+die(){ echo "depgraph: $*" >&2; exit 1; }
+command -v python3 >/dev/null 2>&1 || die "python3 is required but not found"
+
+# First meaningful line of a one-line config file (strip inline `# comment` + whitespace).
+conf1(){ sed -n '1p' "$1" 2>/dev/null | sed 's/[[:space:]]*#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//'; }
+
+# ---- resolve the OpenBMC tree that holds the build -------------------------
+# The build dir supplies the image rootfs; the OpenBMC source tree (found by walking up to a
+# meta-nvidia clone) supplies provenance. Resolution order for the source tree: --openbmc,
+# $DEPGRAPH_OPENBMC, a .depgraph-openbmc file, a meta-nvidia clone above --builddir, or a clone
+# above this tool.
+find_parent_openbmc_from(){   # $1=start dir. echo the nearest ancestor holding meta-nvidia.
+  local d
+  d="$(cd "$1" 2>/dev/null && pwd)" || return
+  while [ -n "$d" ] && [ "$d" != "/" ]; do
+    [ -d "$d/meta-nvidia" ] && { echo "$d"; return; }
+    d="$(dirname "$d")"
+  done
+}
+PARENT_REPO="$(find_parent_openbmc_from "$DIR")"
+
+resolve_openbmc(){
+  local p
+  if [ -n "${OPENBMC:-}" ]; then echo "$OPENBMC"; return; fi
+  if [ -n "${DEPGRAPH_OPENBMC:-}" ]; then echo "$DEPGRAPH_OPENBMC"; return; fi
+  if [ -f "$DIR/.depgraph-openbmc" ]; then conf1 "$DIR/.depgraph-openbmc"; return; fi
+  if [ -n "${BUILDDIR:-}" ]; then p="$(find_parent_openbmc_from "$BUILDDIR")"; [ -n "$p" ] && { echo "$p"; return; }; fi
+  [ -n "$PARENT_REPO" ] && { echo "$PARENT_REPO"; return; }
+  echo ""
+}
+
+machine_of_rootfs(){   # .../work/<machine>-openbmc-<libc>/obmc-phosphor-image/... -> <machine>
+  printf '%s\n' "$1" | sed -E 's#.*/work/([^/]+)-openbmc-[^/]+/obmc-phosphor-image/.*#\1#'
+}
+
+pick_rootfs(){   # $1=machine(optional), $2..=candidate rootfs paths. echo newest matching.
+  local m="$1"; shift
+  local cand=() r machines
+  for r in "$@"; do
+    [ -d "$r/usr/lib/systemd/system" ] || continue
+    if [ -n "$m" ]; then case "$r" in */work/"$m"-openbmc-*) cand+=("$r") ;; esac
+    else cand+=("$r"); fi
+  done
+  [ "${#cand[@]}" -gt 0 ] || return 1
+  if [ -z "$m" ]; then
+    machines="$(for r in "${cand[@]}"; do machine_of_rootfs "$r"; done | sort -u | tr '\n' ' ')"
+    case "$machines" in *' '*' '*) echo "depgraph: multiple machines built: ${machines}-- using newest; pass --machine to pick." >&2 ;; esac
+  fi
+  ls -1dt "${cand[@]}" 2>/dev/null | head -1
+}
+
+find_rootfs_in_builddir(){   # $1=build dir, $2=machine(optional). echo newest matching rootfs.
+  local bd="$1" m="$2" cand=() r pat
+  # A Yocto build dir holds tmp*/work/<machine>-openbmc-<libc>/obmc-phosphor-image/<ver>/rootfs
+  # (tmp* also covers multiconfig's tmp-<mc>). Accept being handed tmp/ or work/ directly too.
+  for pat in "$bd"/tmp*/work/*/obmc-phosphor-image/*/rootfs \
+             "$bd"/work/*/obmc-phosphor-image/*/rootfs \
+             "$bd"/*/obmc-phosphor-image/*/rootfs; do
+    for r in $pat; do cand+=("$r"); done
+  done
+  [ "${#cand[@]}" -gt 0 ] && pick_rootfs "$m" "${cand[@]}" \
+    || die "no built-image rootfs under $bd${m:+ for machine '$m'} -- point --builddir at your Yocto build dir (the one holding tmp/work), build one (bitbake obmc-phosphor-image), or pass --image <rootfs>"
+}
+
+find_image_rootfs(){   # $1=openbmc tree, $2=machine(optional). echo newest matching rootfs.
+  local ob="$1" m="$2" cand=() r pat
+  # Fixed-depth globs (fast) covering build/<conf>/tmp/work and a couple of nesting depths.
+  for pat in "$ob"/build*/tmp/work/*/obmc-phosphor-image/*/rootfs \
+             "$ob"/build*/*/tmp/work/*/obmc-phosphor-image/*/rootfs \
+             "$ob"/build*/*/*/tmp/work/*/obmc-phosphor-image/*/rootfs; do
+    for r in $pat; do cand+=("$r"); done
+  done
+  [ "${#cand[@]}" -gt 0 ] && pick_rootfs "$m" "${cand[@]}" \
+    || die "no built-image rootfs under $ob${m:+ for machine '$m'} -- build one (bitbake obmc-phosphor-image), pass --builddir <build dir>, or --image <rootfs>"
+}
+
+gen_from_image(){   # $1=rootfs. Sets DATASET, MACHINE, IMAGE_ID. Cached by rootfs mtime.
+  local rootfs="$1" ob id out src=()
+  [ -d "$rootfs/usr/lib/systemd/system" ] || die "not an image rootfs (no usr/lib/systemd/system): $rootfs"
+  [ -z "$MACHINE" ] && MACHINE="$(machine_of_rootfs "$rootfs")"
+  [ -n "$MACHINE" ] || MACHINE="rootfs"
+  ob="$(resolve_openbmc)"
+  id="$(python3 - "$rootfs" <<'PY'
+import os,sys,hashlib
+p=os.path.realpath(sys.argv[1])
+try: m=int(os.path.getmtime(p))
+except OSError: m=0
+print(hashlib.sha1(("%s:%d"%(p,m)).encode()).hexdigest()[:12])
+PY
+)"
+  out="data/graphs/graph.image.$MACHINE@$id.json"
+  DATASET="$out"; IMAGE_ID="$id"
+  mkdir -p "$DIR/data/graphs"
+  if [ -f "$DIR/$out" ]; then echo "using cached image graph for $MACHINE  ($out)"; return; fi
+  rm -f "$DIR/data/graphs/graph.image.$MACHINE@"*.json   # drop stale caches for this machine
+  # Provenance: scan meta-nvidia (fast, NVIDIA-focused) if present, else the whole tree.
+  if [ -n "$ob" ]; then
+    if [ -d "$ob/meta-nvidia" ]; then src=(--source-tree "$ob/meta-nvidia"); else src=(--source-tree "$ob"); fi
+  fi
+  echo "parsing built image: $MACHINE  ($rootfs)"
+  [ -n "$ob" ] && echo "  recovering provenance from $ob ..." >&2
+  ( cd "$DIR" && python3 "$DIR/parse_units.py" --image "$rootfs" "${src[@]}" -o "$DIR/$out" >/dev/null ) \
+    || die "parser failed on image $rootfs"
+}
+
+usage(){ cat <<'EOF'
+depgraph -- open the OpenBMC service dependency graph in your browser, focused on a service.
+
+Graphs a real BUILT IMAGE (complete & accurate): point it at your build dir, it finds the image
+rootfs underneath, parses it with full systemd load semantics, and serves the offline UI on
+127.0.0.1.
+
+  depgraph --builddir <dir>              graph the built image under <dir> (the usual way)
+  depgraph --builddir <dir> <service>    focus on a service (fuzzy match)
+  depgraph --builddir <dir> --machine lupine   pick the board when several are built
+  depgraph --image <rootfs>              parse a specific rootfs directly (skip discovery)
+  depgraph --stop                        stop the local server
+
+      --builddir DIR the Yocto build dir (the one holding tmp/work). depgraph finds the image
+                     rootfs under it: tmp*/work/<machine>-openbmc-*/obmc-phosphor-image/*/rootfs.
+      --machine M    built-image machine to graph (auto-detected if only one is built)
+      --image DIR    rootfs to parse directly (e.g. .../obmc-phosphor-image/1.0/rootfs)
+      --openbmc DIR  OpenBMC source tree used to recover NVIDIA vendor/layer provenance. Usually
+                     auto-found by walking up from --builddir to a meta-nvidia clone; override
+                     with --openbmc / $DEPGRAPH_OPENBMC / .depgraph-openbmc.
+      --dataset F    use a specific graph file as-is (skips generation)
+  -p, --port N       web server port (default: auto from 8753)
+      --host ADDR    bind address (default 127.0.0.1). --host 0.0.0.0 exposes it on this host's
+                     network so another machine can open it (read-only graph).
+  -h, --help
+EOF
+}
+
+# ---- args -------------------------------------------------------------------
+DATASET="data/graph.json"; PORT=""; QUERY=""
+ACTION="open"; FORCE_DATASET=0
+MACHINE=""            # built-image machine (e.g. lupine, moonraker); auto-detected if unset
+IMAGE=""              # explicit rootfs path (skips machine auto-discovery)
+BUILDDIR=""           # Yocto build dir holding tmp/work (primary way to locate the image rootfs)
+OPENBMC=""            # OpenBMC source tree (provenance labels; auto-found from --builddir if unset)
+BIND="127.0.0.1"      # server bind address; --host 0.0.0.0 to expose on this host's network
+POS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help)     usage; exit 0 ;;
+    --stop)        ACTION="stop"; shift ;;
+    --machine)     MACHINE="${2:-}"; [ -n "$MACHINE" ] || die "--machine needs a name (e.g. lupine)"; shift 2 ;;
+    --image)       IMAGE="${2:-}"; [ -n "$IMAGE" ] || die "--image needs a rootfs path"; shift 2 ;;
+    --builddir)    BUILDDIR="${2:-}"; [ -n "$BUILDDIR" ] || die "--builddir needs a directory"; shift 2 ;;
+    --openbmc)     OPENBMC="${2:-}"; [ -n "$OPENBMC" ] || die "--openbmc needs a directory"; shift 2 ;;
+    --host|--bind) BIND="${2:-}"; [ -n "$BIND" ] || die "--host needs an address (e.g. 0.0.0.0)"; shift 2 ;;
+    --dataset)     DATASET="${2:-}"; [ -n "$DATASET" ] || die "--dataset needs a file"; FORCE_DATASET=1; shift 2 ;;
+    -p|--port)     PORT="${2:-}"; shift 2 ;;
+    --)            shift; while [ $# -gt 0 ]; do POS+=("$1"); shift; done; break ;;
+    -*)            die "unknown option: $1 (try -h)" ;;
+    *)             POS+=("$1"); shift ;;
+  esac
+done
+
+# ---- helpers ----------------------------------------------------------------
+urlenc(){ python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=""))' "$1"; }
+
+serves_ours(){   # $1=port -> 0 if our static server answers there (graph + index present)
+  python3 - "$1" "$DATASET" <<'PY' >/dev/null 2>&1
+import sys,urllib.request
+port,ds=sys.argv[1],sys.argv[2]
+for p in (ds,"index.html"):
+    urllib.request.urlopen("http://127.0.0.1:%s/%s"%(port,p),timeout=0.5).read(1)
+PY
+}
+port_free(){     # $1=port -> 0 if free
+  python3 - "$1" <<'PY'
+import socket,sys
+s=socket.socket()
+try: s.bind(("127.0.0.1",int(sys.argv[1]))); s.close()
+except OSError: sys.exit(1)
+sys.exit(0)
+PY
+}
+advertise_addr(){   # the address to put in the URL (reachable by whoever opens it)
+  case "$BIND" in
+    127.0.0.1|localhost) echo "127.0.0.1" ;;
+    0.0.0.0|"") hostname -I 2>/dev/null | awk '{print $1; exit}' | grep . || echo "$BIND" ;;
+    *) echo "$BIND" ;;
+  esac
+}
+start_server(){  # $1=port
+  local p="$1" pid addr
+  addr="$(advertise_addr)"
+  nohup python3 -m http.server "$p" --bind "$BIND" --directory "$DIR" >/dev/null 2>&1 &
+  pid=$!
+  printf 'DEPGRAPH_PID=%s\nDEPGRAPH_PORT=%s\n' "$pid" "$p" > "$STATEFILE"
+  if ! python3 - "$p" "$DATASET" "$addr" <<'PY'
+import sys,urllib.request,time
+port,ds,addr=sys.argv[1],sys.argv[2],sys.argv[3]
+for _ in range(30):
+    try: urllib.request.urlopen("http://%s:%s/%s"%(addr,port,ds),timeout=0.3).read(1); sys.exit(0)
+    except Exception: time.sleep(0.1)
+sys.exit(1)
+PY
+  then die "server did not come up on $addr:$p"; fi
+  [ "$BIND" = "127.0.0.1" ] || echo "depgraph: exposed on the network ($BIND) -- anyone who can reach this host can view the graph" >&2
+  echo "serving $DIR on http://$addr:$p (pid $pid) -- stop with: ./depgraph --stop"
+}
+ensure_server(){ # sets SRV
+  local rport
+  if [ -f "$STATEFILE" ]; then
+    rport="$(sed -n 's/^DEPGRAPH_PORT=//p' "$STATEFILE" 2>/dev/null || true)"
+    if [ -n "$rport" ] && serves_ours "$rport"; then SRV="$rport"; return; fi
+  fi
+  local base="${PORT:-8753}" p off
+  for off in 0 1 2 3 4 5 6 7 8 9 10; do
+    p=$((base+off))
+    if serves_ours "$p"; then SRV="$p"; return; fi          # already ours
+    if port_free "$p"; then start_server "$p"; SRV="$p"; return; fi
+    [ -n "$PORT" ] && die "port $PORT is in use by another process"
+  done
+  die "no free port found near $base (try --port N)"
+}
+open_url(){      # $1=url
+  echo "$1"
+  # $BROWSER first: in a Cursor/VS Code Remote-SSH terminal this opens the URL on your LOCAL
+  # machine (and the editor auto-forwards the port). Harmless if unset.
+  if [ -n "${BROWSER:-}" ] && "$BROWSER" "$1" >/dev/null 2>&1; then return; fi
+  local opener=""
+  case "$(uname -s)" in Darwin) opener="open" ;; Linux) opener="xdg-open" ;; esac
+  if [ -n "$opener" ] && command -v "$opener" >/dev/null 2>&1; then
+    "$opener" "$1" >/dev/null 2>&1 || echo "(could not auto-open -- paste/Cmd-click the URL above)"
+  else
+    echo "(open the URL above in a browser -- in Cursor, Cmd-click it or use the Ports panel)"
+  fi
+}
+
+# ---- actions ----------------------------------------------------------------
+if [ "$ACTION" = "stop" ]; then
+  if [ -f "$STATEFILE" ]; then
+    rpid="$(sed -n 's/^DEPGRAPH_PID=//p' "$STATEFILE" 2>/dev/null || true)"
+    if [ -n "${rpid:-}" ] && kill -0 "$rpid" 2>/dev/null; then kill "$rpid" 2>/dev/null && echo "stopped server (pid $rpid)"; fi
+    rm -f "$STATEFILE"
+  else echo "no server recorded"; fi
+  exit 0
+fi
+
+# ---- pick the graph (built image, or a pinned --dataset), then resolve a focus ----
+MACHINE_LABEL=""; IMAGE_ID=""
+np=${#POS[@]}
+[ "$np" -le 1 ] || die "give at most one service (got $np positionals); use --machine for the board"
+QUERY="${POS[0]:-}"
+
+if [ "$FORCE_DATASET" -ne 1 ]; then
+  if [ -z "$IMAGE" ]; then
+    if [ -n "$BUILDDIR" ]; then
+      [ -d "$BUILDDIR" ] || die "--builddir is not a directory: $BUILDDIR"
+      IMAGE="$(find_rootfs_in_builddir "$BUILDDIR" "$MACHINE")"
+    else
+      OB="$(resolve_openbmc)"
+      [ -n "$OB" ] || die "no build found. Point depgraph at your build with:
+  ./depgraph --builddir <your Yocto build dir>
+  (or --openbmc DIR / \$DEPGRAPH_OPENBMC / .depgraph-openbmc / --image <rootfs> directly)"
+      IMAGE="$(find_image_rootfs "$OB" "$MACHINE")"
+    fi
+  fi
+  gen_from_image "$IMAGE"           # sets DATASET, MACHINE, IMAGE_ID
+  MACHINE_LABEL="$MACHINE"
+fi
+
+[ -f "$DIR/$DATASET" ] || die "$DATASET not found"
+
+ID=""
+if [ -n "$QUERY" ]; then
+  out="$(python3 - "$QUERY" "$DIR/$DATASET" <<'PY'
+import json,sys
+q=sys.argv[1]; ql=q.lower()
+try: ids=[n["id"] for n in json.load(open(sys.argv[2])).get("nodes",[])]
+except Exception as e: print("ERR "+str(e)); sys.exit(0)
+SUF=(".service",".target",".socket",".timer",".mount",".path",".device",".slice",".scope")
+NS="xyz.openbmc_project."
+def stem(s):
+    for x in SUF:
+        if s.endswith(x): return s[:-len(x)]
+    return s
+# 'xyz.openbmc_project.' namespace is implicit: it may be omitted, so
+# 'config.image.init' resolves to 'xyz.openbmc_project.Config.Image.Init.service'.
+qls=[ql] if ql.startswith(NS) else [ql, NS+ql]
+if q in ids: print("OK "+q); sys.exit(0)                       # exact
+ci=[i for i in ids if i.lower() in qls]
+if len(ci)==1: print("OK "+ci[0]); sys.exit(0)                 # exact, case-insensitive (namespace optional)
+st=[i for i in ids if stem(i).lower() in qls or stem(i).lower().split(".")[-1]==ql]
+if len(st)==1: print("OK "+st[0]); sys.exit(0)                 # exact ignoring unit suffix (namespace optional)
+svc=[i for i in st if i.endswith(".service")]
+if len(svc)==1: print("OK "+svc[0]); sys.exit(0)               # ambiguous only by unit type -> prefer the .service
+sub=[i for i in ids if ql in i.lower()]
+if len(sub)==1: print("OK "+sub[0]); sys.exit(0)               # unique substring
+if len(sub)>1:
+    print("MANY")
+    for i in sorted(sub)[:15]: print(i)
+    if len(sub)>15: print("... and %d more"%(len(sub)-15))
+    sys.exit(0)
+print("NONE")
+PY
+)" || true
+  first="$(printf '%s\n' "$out" | head -1)"
+  case "$first" in
+    "OK "*) ID="${first#OK }" ;;
+    MANY)   echo "depgraph: '$QUERY' is ambiguous -- be more specific:" >&2
+            printf '%s\n' "$out" | tail -n +2 | sed 's/^/  /' >&2; exit 4 ;;
+    NONE)   echo "depgraph: no service matches '$QUERY' in $DATASET. Run ./depgraph (no arg) to browse." >&2; exit 3 ;;
+    ERR*)   die "could not read $DATASET: ${first#ERR }" ;;
+    *)      die "unexpected resolver output" ;;
+  esac
+fi
+
+ensure_server   # sets SRV
+# Carry the dataset + image identity + focus in the URL fragment so re-running retargets an
+# already-open tab (hashchange) without a full reload when only the focus changed.
+frag="#dataset=$(urlenc "$DATASET")"
+[ -n "$MACHINE_LABEL" ] && frag="$frag&branch=$(urlenc "$MACHINE_LABEL")&sha=$(urlenc "$IMAGE_ID")"
+[ -n "$ID" ]            && frag="$frag&select=$(urlenc "$ID")"
+open_url "http://$(advertise_addr):$SRV/$frag"
